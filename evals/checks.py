@@ -13,12 +13,15 @@ import re
 from dataclasses import dataclass, field
 
 # ── CFO output format compliance ─────────────────────────────────────────────
+# Matched against markdown heading lines, case-insensitively. The guidance
+# heading carries the period ("## GUIDANCE RECOMMENDATION — Q2 (next quarter)",
+# or "## Q4 GUIDANCE RECOMMENDATION" in older runs), so match the name only.
 REQUIRED_CFO_SECTIONS = [
-    "## EXECUTIVE SUMMARY",
-    "## Q4 GUIDANCE RECOMMENDATION",
-    "## TOP 3 RISKS TO GUIDANCE",
-    "## BOARD RECOMMENDATION",
-    "## DISSENTING VIEW",
+    "EXECUTIVE SUMMARY",
+    "GUIDANCE RECOMMENDATION",
+    "TOP 3 RISKS TO GUIDANCE",
+    "BOARD RECOMMENDATION",
+    "DISSENTING VIEW",
 ]
 VALID_GUIDANCE_CALLS = ("MAINTAIN", "RAISE", "LOWER")
 
@@ -46,7 +49,8 @@ def check_cfo_format(cfo_output: str) -> FormatCheckResult:
     in agents.py. This is a hard, deterministic check — the system prompt gives
     the model an explicit template, so drift here means the model isn't
     following instructions (or the template needs updating)."""
-    missing = [s for s in REQUIRED_CFO_SECTIONS if s not in cfo_output]
+    headings = [line.upper() for line in cfo_output.splitlines() if line.lstrip().startswith("##")]
+    missing = [s for s in REQUIRED_CFO_SECTIONS if not any(s in h for h in headings)]
     has_call = any(call in cfo_output.upper() for call in VALID_GUIDANCE_CALLS)
     return FormatCheckResult(ok=not missing and has_call, missing_sections=missing, has_guidance_call=has_call)
 

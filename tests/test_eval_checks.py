@@ -35,7 +35,20 @@ def test_check_cfo_format_flags_missing_section():
     broken = VALID_CFO_OUTPUT.replace("## DISSENTING VIEW\n", "")
     result = check_cfo_format(broken)
     assert result.ok is False
-    assert "## DISSENTING VIEW" in result.missing_sections
+    assert "DISSENTING VIEW" in result.missing_sections
+
+
+def test_check_cfo_format_accepts_period_in_guidance_heading():
+    # Current template puts the period after the name; older runs put "Q4" first.
+    for heading in ("## GUIDANCE RECOMMENDATION — Q2 (next quarter)", "## Q4 GUIDANCE RECOMMENDATION"):
+        output = VALID_CFO_OUTPUT.replace("## Q4 GUIDANCE RECOMMENDATION", heading)
+        assert check_cfo_format(output).ok, heading
+
+
+def test_check_cfo_format_requires_sections_as_headings():
+    # Mentioning a section name in body text is not the same as having the section.
+    broken = VALID_CFO_OUTPUT.replace("## DISSENTING VIEW", "No DISSENTING VIEW this time.")
+    assert "DISSENTING VIEW" in check_cfo_format(broken).missing_sections
 
 
 def test_check_cfo_format_flags_missing_guidance_call():

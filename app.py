@@ -305,7 +305,7 @@ async def run_full_debate(scenario_key: str, real_ticker: str, api_key: str = ""
     }
 
     node_desc = {
-        "revenue_analyst": "📈 Revenue Analyst analyzing Q3...",
+        "revenue_analyst": "📈 Revenue Analyst analyzing the quarter...",
         "cost_analyst":    "🔍 Cost Analyst cross-examining...",
         "revenue_rebuttal": "⚡ Revenue Analyst rebuts...",
         "risk_officer":    "🚨 Risk Officer auditing tension...",
