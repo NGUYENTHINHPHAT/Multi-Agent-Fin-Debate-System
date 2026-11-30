@@ -14,6 +14,8 @@ from langgraph.graph import StateGraph, END
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from forecast import format_forecast_for_prompt
+
 # ── LLM Setup ──────────────────────────────────────────────────────────────
 def get_llm(temperature: float = 0.7):
     return ChatAnthropic(
@@ -201,11 +203,13 @@ async def revenue_analyst_node(state: FinanceState) -> dict:
 
 {next_period} GUIDANCE RANGE: ${fwd['q4_revenue_low']:,} – ${fwd['q4_revenue_high']:,}
 
+{format_forecast_for_prompt(scenario)}
+
 KEY FACTS:
 - {scenario['risks'][0]}
 - {scenario['opportunities'][0]}
 
-Provide your revenue analysis and defend the {next_period} guidance range. Be specific about pipeline coverage and NRR expansion assumptions."""
+Provide your revenue analysis and defend the {next_period} guidance range. Use the model forecast as your quantitative baseline: argue why the quarter should land at, above, or below its base case. Be specific about pipeline coverage and NRR expansion assumptions."""
 
     response = await llm.ainvoke([
         SystemMessage(content=RA_SYSTEM),
@@ -252,6 +256,8 @@ STEP 1 — YOUR INDEPENDENT COST ANALYSIS (from raw data):
 - IT Budget Freeze: {macro.get('customer_segment_IT_budget_freeze_pct', 'N/A')}% of customer segment
 - Competitor price cuts: {macro.get('competitor_pricing_cuts_pct', 'N/A')}%
 
+{format_forecast_for_prompt(scenario)}
+
 STRUCTURAL RISKS TO CONSIDER:
 {chr(10).join('- ' + r for r in scenario['risks'])}
 
@@ -261,7 +267,7 @@ Now read their position and identify where their assumptions conflict with your 
 REVENUE ANALYST'S POSITION:
 {state['revenue_analysis']}
 
-Provide: (1) your independent cost view, (2) specific points where you disagree with the RA and why. Be adversarial but factual. Focus on margin compression, opex ramp, and CAC efficiency."""
+Provide: (1) your independent cost view, (2) specific points where you disagree with the RA and why. Be adversarial but factual. Focus on margin compression, opex ramp, and CAC efficiency. When you argue the downside, say which model EBITDA scenario (bear/base/bull) you think is most likely and why."""
 
     response = await llm.ainvoke([
         SystemMessage(content=CA_SYSTEM),
@@ -377,6 +383,9 @@ STEP 1 — YOUR INDEPENDENT RISK ASSESSMENT (from raw financials):
 - Fed Funds Rate: {macro.get('fed_funds_rate', 'N/A')}%
 - Sector Growth: {macro.get('enterprise_software_growth_sector', macro.get('industrial_pmi', 'N/A'))}
 
+{format_forecast_for_prompt(scenario)}
+If management guidance sits outside the model range, weigh that as direct evidence on whether the guidance range is still defensible.
+
 KNOWN RISKS:
 {chr(10).join('- ' + r for r in scenario['risks'])}
 
@@ -463,8 +472,11 @@ CURRENT GUIDANCE:
 - {next_period} OpEx Target: ${fwd['q4_opex_projected']:,}
 {fy_target_line}
 
+{format_forecast_for_prompt(scenario)}
+
 DISAGREEMENT SCORE: {state.get('disagreement_score', 0.5):.0%} tension between analysts
 
+Anchor your Q4 guidance recommendation to the model range above; if you recommend a range outside it, say why in the Key Assumption line.
 Produce your structured board recommendation following the exact format in your system instructions."""
 
     response = await llm.ainvoke([

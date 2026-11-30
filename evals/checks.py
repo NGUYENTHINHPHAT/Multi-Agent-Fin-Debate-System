@@ -85,7 +85,15 @@ def _known_numeric_values(scenario: dict) -> list[float]:
         for item in scenario.get(section, []):
             if isinstance(item, str):
                 values.extend(extract_dollar_figures(item))
+    # The deterministic model forecast (base/range, EBITDA scenarios,
+    # sensitivity grid) is source data the agents are told to cite.
+    values.extend(_forecast_dollar_values(scenario))
     return values
+
+
+def _forecast_dollar_values(scenario: dict) -> list[float]:
+    from forecast import get_model_forecast, grounding_values
+    return grounding_values(get_model_forecast(scenario))
 
 
 # Percentages, day-counts, and ratios (gross_margin, churn_rate, fed_funds_rate,
@@ -124,12 +132,19 @@ def _structured_dollar_values(scenario: dict) -> list[float]:
     numeric coincidences with no real meaning — e.g. $840M + $156M FFO lands
     within 3% of a genuinely invented $999M, which would hide it instead of
     catching a legitimate derivation."""
-    return [
+    values = [
         float(v)
         for section in ("financials", "forward_guidance")
         for v in scenario.get(section, {}).values()
         if isinstance(v, (int, float)) and abs(v) >= _DOLLAR_SCALE_FLOOR
     ]
+    # Model base/low/high are same-entity figures too (e.g. "guidance midpoint
+    # is $0.6M below the model base"). The sensitivity grid is left out: 25
+    # cells would make pairwise sums match almost anything.
+    from forecast import get_model_forecast
+    fc = get_model_forecast(scenario) or {}
+    values += [float(fc[k]) for k in ("base", "low", "high") if fc.get(k)]
+    return values
 
 
 def _pairwise_derived_values(dollar_scale: list[float]) -> list[float]:

@@ -18,6 +18,7 @@ load_dotenv()
 
 from agents import build_graph, FinanceState
 from data_loader import get_scenario_by_ticker, fetch_real_scenario, SCENARIOS
+from forecast import format_forecast_md, get_model_forecast, guidance_check
 from demo_data import (
     DEMO_SCENARIO_MD, DEMO_TRANSCRIPT, DEMO_RA_FULL,
     DEMO_CA, DEMO_RO_BASE, DEMO_CFO, DEMO_META,
@@ -97,6 +98,15 @@ def scenario_summary_md(scenario: dict) -> str:
     fwd = scenario["forward_guidance"]
     gross = fin.get("gross_margin") or "N/A"
     ebitda_m = fin.get("ebitda_margin") or "N/A"
+    fc = get_model_forecast(scenario)
+    model_line = "N/A"
+    if fc:
+        model_line = f"{_fmt(fc['low'])} – {_fmt(fc['high'])} (base {_fmt(fc['base'])})"
+        check = guidance_check(fc, fwd)
+        if check:
+            model_line += f" — guidance {check['position']}"
+        elif fwd.get("source") == "model":
+            model_line += " — guidance column is this model range (no guidance in SEC filings)"
     return f"""
 ## 📊 {scenario['company']}
 **Period:** {scenario['period']} | **Context:** {scenario['context']}
@@ -104,6 +114,7 @@ def scenario_summary_md(scenario: dict) -> str:
 | Metric | Most Recent Quarter | Next Quarter Guidance |
 |--------|--------------------|-----------------------|
 | Revenue | {_fmt(fin.get('revenue_q3_actual'))} | {_fmt(fwd.get('q4_revenue_low'))} – {_fmt(fwd.get('q4_revenue_high'))} |
+| Revenue — model forecast | — | {model_line} |
 | YoY Growth | {fin.get('revenue_growth_yoy', 0):.1f}% | — |
 | Gross Margin | {gross}{'%' if gross != 'N/A' else ''} | — |
 | EBITDA | {_fmt(fin.get('ebitda'))} ({ebitda_m}{'%' if ebitda_m != 'N/A' else ''}) | — |
@@ -231,11 +242,10 @@ async def run_full_debate(scenario_key: str, real_ticker: str, api_key: str = ""
     if api_key:
         os.environ["ANTHROPIC_API_KEY"] = api_key
 
-    _empty = ("", "", "", "", "", "", build_turns_md(set(), None), "", "", "", "")
-
+    
     if real_ticker:
         yield ("", f"*Contacting SEC EDGAR for **{real_ticker}**...*", "", "", "", "",
-               build_turns_md(set(), None), f"🔄 Fetching EDGAR data for {real_ticker}...", "", "", "")
+               build_turns_md(set(), None), f"🔄 Fetching EDGAR data for {real_ticker}...", "", "", "", "")
         scenario = await fetch_real_scenario(real_ticker)
         if not scenario:
             yield (
@@ -245,17 +255,18 @@ async def run_full_debate(scenario_key: str, real_ticker: str, api_key: str = ""
                 "", "", "", "",
                 build_turns_md(set(), None),
                 f"❌ EDGAR lookup failed for {real_ticker}",
-                "", "", "",
+                "", "", "", "",
             )
             return
     else:
         scenario = get_scenario_by_ticker(scenario_key)
         if not scenario:
-            yield "❌ Scenario not found", "", "", "", "", "", build_turns_md(set(), None), "", "", "", ""
+            yield "❌ Scenario not found", "", "", "", "", "", build_turns_md(set(), None), "", "", "", "", ""
             return
 
-    # Scenario header
+    # Scenario header + deterministic forecast (shown before any agent runs)
     scenario_md = scenario_summary_md(scenario)
+    forecast_md = format_forecast_md(scenario)
 
     initial_state: FinanceState = {
         "scenario": scenario,
@@ -349,6 +360,7 @@ async def run_full_debate(scenario_key: str, real_ticker: str, api_key: str = ""
                 build_turns_md(completed_turns, active_turn),
                 status,
                 "", "", "",  # state placeholders during run
+                forecast_md,
             )
 
     progress(1.0, desc="✅ Debate complete!")
@@ -366,7 +378,9 @@ async def run_full_debate(scenario_key: str, real_ticker: str, api_key: str = ""
         status,
         debate_transcript,   # → transcript_state
         cfo_out,             # → cfo_state
-        json.dumps({"company": company, "period": period, "scenario_md": scenario_md}),  # → meta_state
+        json.dumps({"company": company, "period": period,
+                    "scenario_md": scenario_md + "\n\n" + forecast_md}),  # → meta_state
+        forecast_md,
     )
 
 
@@ -482,6 +496,12 @@ Built with [LangGraph](https://github.com/langchain-ai/langgraph) + [Anthropic C
                 value="*Debate will appear here in real-time...*"
             )
 
+        with gr.TabItem("📐 Forecast & Sensitivity"):
+            forecast_box = gr.Markdown(
+                value=format_forecast_md(SCENARIOS["TCORP"]),
+                elem_id="forecast-box",
+            )
+
         with gr.TabItem("📈 Revenue Analyst"):
             ra_box = gr.Markdown(label="Revenue Analyst Output", elem_id="ra-box")
 
@@ -546,20 +566,27 @@ Data is pulled **live from SEC EDGAR** (real 10-Q filings) + **FRED API** (live 
             DEMO_TRANSCRIPT,
             DEMO_CFO,
             DEMO_META,
+            format_forecast_md(SCENARIOS["TCORP"]),
         )
 
     run_btn.click(
         fn=run_full_debate,
         inputs=[scenario_dropdown, real_ticker_input, api_key_input],
         outputs=[scenario_box, debate_log, ra_box, ca_box, ro_box, cfo_box, turns_box, status_bar,
-                 transcript_state, cfo_state, meta_state],
+                 transcript_state, cfo_state, meta_state, forecast_box],
     )
 
     demo_btn.click(
         fn=load_demo,
         inputs=[],
         outputs=[scenario_box, debate_log, ra_box, ca_box, ro_box, cfo_box, turns_box, status_bar,
-                 transcript_state, cfo_state, meta_state],
+                 transcript_state, cfo_state, meta_state, forecast_box],
+    )
+
+    scenario_dropdown.change(
+        fn=lambda key: format_forecast_md(SCENARIOS[key]),
+        inputs=[scenario_dropdown],
+        outputs=[forecast_box],
     )
 
     dl_transcript_btn.click(

@@ -136,3 +136,18 @@ async def test_run_debate_stream_callback_receives_every_message(fake_llm_factor
 
     assert received == ["Revenue Analyst", "Cost Analyst", "Revenue Analyst", "Risk Officer", "CFO"]
     assert result["phase"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_every_agent_prompt_includes_the_model_forecast(fake_llm_factory):
+    llm = fake_llm_factory(FakeLLM({"Chief Risk Officer": "Register.\nESCALATE: NO"}))
+    graph = build_graph()
+    await graph.ainvoke(make_state(SCENARIOS["TCORP"]))
+
+    # RA, CA, RO and CFO each get the forecast block; the rebuttal works off
+    # the CA's challenge instead.
+    prompts = [call[1].content for call in llm.calls]
+    assert len(prompts) == 5
+    with_forecast = [i for i, p in enumerate(prompts) if "MODEL FORECAST" in p]
+    assert with_forecast == [0, 1, 3, 4]
+    assert "$538.1M" in prompts[4]

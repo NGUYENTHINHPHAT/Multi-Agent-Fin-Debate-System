@@ -11,6 +11,8 @@ from datetime import datetime
 from typing import Optional
 import httpx
 
+from forecast import build_model_forecast
+
 # ── FRED (Federal Reserve Economic Data) ─────────────────────────────────────
 FRED_API_KEY = os.environ.get("FRED_API_KEY", "")
 FRED_BASE = "https://api.stlouisfed.org/fred/series/observations"
@@ -91,125 +93,175 @@ async def fetch_edgar_facts(cik: str) -> Optional[dict]:
     return None
 
 
-def _extract_quarterly(us_gaap: dict, *field_names: str) -> Optional[list]:
-    """Merge quarterly entries (≈90 days) across all field names, newest first.
+# ── Quarter extraction ────────────────────────────────────────────────────────
+# XBRL company facts mix three shapes of duration data:
+#   - 3-month values (most income-statement items in a 10-Q)
+#   - year-to-date values (cash-flow items: 6- and 9-month in 10-Qs)
+#   - annual values (10-K) — there is no Q4 10-Q, so Q4 only exists as
+#     annual minus the 9-month year-to-date figure.
+# _quarter_value() handles all three, so every quarter (Q4 included) and every
+# line item (D&A, operating cash flow, capex) lines up on the same period.
+_QUARTER_DAYS = (60, 105)
+_ONE_QUARTER_APART = (75, 105)
+_CONTIGUOUS_QUARTERS = (80, 100)
 
-    Collects from every matching field before deduplicating so that companies
-    that switched GAAP concepts (e.g. Revenues → RevenueFromContract post-ASC 606)
-    return their most recent data rather than stopping at the first field found.
-    """
-    all_entries = []
+
+def _days(start: str, end: str) -> int:
+    return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
+
+
+def _collect_entries(us_gaap: dict, *field_names: str) -> list:
+    """All 10-Q/10-K duration entries across `field_names`, one per
+    (start, end) — the most recently filed wins, so restatements override.
+
+    Merging across field names handles companies that switched GAAP concepts
+    (e.g. Revenues → RevenueFromContractWithCustomer... after ASC 606)."""
+    by_period = {}
     for name in field_names:
-        units_usd = us_gaap.get(name, {}).get("units", {}).get("USD", [])
-        for u in units_usd:
-            if u.get("form") != "10-Q":
+        for u in us_gaap.get(name, {}).get("units", {}).get("USD", []):
+            form = u.get("form", "")
+            start, end = u.get("start"), u.get("end")
+            if not (form.startswith("10-Q") or form.startswith("10-K")) or not start or not end:
                 continue
-            start, end = u.get("start", ""), u.get("end", "")
-            if start and end:
-                try:
-                    days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
-                    if 60 <= days <= 105:
-                        all_entries.append(u)
-                except ValueError:
-                    pass
-    if not all_entries:
-        return None
-    all_entries.sort(key=lambda x: (x.get("end", ""), x.get("filed", "")), reverse=True)
-    seen, deduped = set(), []
-    for q in all_entries:
-        if q["end"] not in seen:
-            seen.add(q["end"])
-            deduped.append(q)
-    return deduped
+            try:
+                _days(start, end)
+            except ValueError:
+                continue
+            key = (start, end)
+            if key not in by_period or u.get("filed", "") > by_period[key].get("filed", ""):
+                by_period[key] = u
+    return list(by_period.values())
+
+
+def _quarter_value(entries: list, end: str) -> Optional[float]:
+    """The 3-month value for the quarter ending `end`: reported directly, or
+    derived as year-to-date minus the previous year-to-date (Q2 = 6M − Q1,
+    Q3 = 9M − 6M, Q4 = annual − 9M)."""
+    ending = [u for u in entries if u["end"] == end]
+    for u in ending:
+        if _QUARTER_DAYS[0] <= _days(u["start"], end) <= _QUARTER_DAYS[1]:
+            return u["val"]
+    for ytd in ending:
+        if _days(ytd["start"], end) <= _QUARTER_DAYS[1]:
+            continue
+        for prev in entries:
+            if (prev["start"] == ytd["start"]
+                    and _ONE_QUARTER_APART[0] <= _days(prev["end"], end) <= _ONE_QUARTER_APART[1]):
+                return ytd["val"] - prev["val"]
+    return None
+
+
+def _fiscal_period(entries: list, end: str) -> str:
+    """Fiscal quarter label for the quarter ending `end`. 10-Q entries carry
+    it in `fp`; a quarter that only appears in a 10-K is Q4."""
+    ending = [u for u in entries if u["end"] == end]
+    for u in ending:
+        if u.get("form", "").startswith("10-Q") and str(u.get("fp", "")).startswith("Q"):
+            return u["fp"]
+    return "Q4" if any(u.get("form", "").startswith("10-K") for u in ending) else "Q?"
+
+
+def _quarterly_series(us_gaap: dict, *field_names: str) -> list:
+    """Most recent unbroken run of quarterly values, oldest → newest, as
+    [{"end", "val", "fp"}]. A gap (a quarter that can't be reconstructed)
+    ends the run, so "4 quarters back" always means the same quarter last year."""
+    entries = _collect_entries(us_gaap, *field_names)
+    series = []
+    for end in sorted({u["end"] for u in entries}):
+        val = _quarter_value(entries, end)
+        if val is not None:
+            series.append({"end": end, "val": val, "fp": _fiscal_period(entries, end)})
+    if not series:
+        return []
+    run = [series[-1]]
+    for q in reversed(series[:-1]):
+        if _CONTIGUOUS_QUARTERS[0] <= _days(q["end"], run[0]["end"]) <= _CONTIGUOUS_QUARTERS[1]:
+            run.insert(0, q)
+        else:
+            break
+    return run
+
+
+REVENUE_FIELDS = (
+    "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "SalesRevenueNet",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+)
+HISTORY_QUARTERS = 12   # quarters of history kept on the scenario
 
 
 def build_edgar_scenario(ticker: str, company_name: str, facts: dict, fed_rate: float = FRED_FALLBACK_RATE) -> Optional[dict]:
     """Build an agent-compatible scenario dict from raw EDGAR company facts."""
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
 
-    revenue_data = _extract_quarterly(
-        us_gaap,
-        "Revenues",
-        "RevenueFromContractWithCustomerExcludingAssessedTax",
-        "SalesRevenueNet",
-        "RevenueFromContractWithCustomerIncludingAssessedTax",
-    )
-    if not revenue_data:
+    revenue_series = _quarterly_series(us_gaap, *REVENUE_FIELDS)
+    if not revenue_series:
         return None
 
-    latest = revenue_data[0]
-    prior_yr = revenue_data[4] if len(revenue_data) > 4 else revenue_data[-1]
-    rev_current = latest.get("val", 0)
-    rev_prior = prior_yr.get("val", 0)
+    latest = revenue_series[-1]
+    end_date = latest["end"]
+    rev_current = latest["val"]
+    rev_prior = revenue_series[-5]["val"] if len(revenue_series) >= 5 else 0
     rev_growth = round((rev_current - rev_prior) / rev_prior * 100, 2) if rev_prior else 0.0
 
-    gp_data = _extract_quarterly(us_gaap, "GrossProfit")
-    gross_margin = None
-    if gp_data and rev_current:
-        gross_margin = round(gp_data[0].get("val", 0) / rev_current * 100, 1)
+    def at_latest(*fields):
+        return _quarter_value(_collect_entries(us_gaap, *fields), end_date)
 
-    opex_data = _extract_quarterly(us_gaap, "OperatingExpenses")
-    opex = opex_data[0].get("val", 0) if opex_data else 0
+    gross_profit = at_latest("GrossProfit")
+    gross_margin = round(gross_profit / rev_current * 100, 1) if gross_profit is not None and rev_current else None
 
-    oi_data = _extract_quarterly(us_gaap, "OperatingIncomeLoss")
-    da_data = _extract_quarterly(
-        us_gaap,
-        "DepreciationDepletionAndAmortization",
-        "DepreciationAndAmortization",
-    )
+    operating_income = at_latest("OperatingIncomeLoss")
+    opex = at_latest("OperatingExpenses")
+    if opex is None and gross_profit is not None and operating_income is not None:
+        opex = gross_profit - operating_income   # OpEx = gross profit − operating income
+
+    da = at_latest("DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+                   "DepreciationAmortizationAndAccretionNet")
     ebitda, ebitda_margin = None, None
-    if oi_data:
-        oi = oi_data[0].get("val", 0)
-        da = da_data[0].get("val", 0) if da_data else 0
-        ebitda = oi + da
+    if operating_income is not None:
+        ebitda = operating_income + (da or 0)
         ebitda_margin = round(ebitda / rev_current * 100, 1) if rev_current else None
 
-    cfo_data = _extract_quarterly(us_gaap, "NetCashProvidedByUsedInOperatingActivities")
-    capex_data = _extract_quarterly(us_gaap, "PaymentsToAcquirePropertyPlantAndEquipment")
-    fcf = None
-    if cfo_data and capex_data:
-        fcf = cfo_data[0].get("val", 0) - capex_data[0].get("val", 0)
+    op_cash = at_latest("NetCashProvidedByUsedInOperatingActivities")
+    capex = at_latest("PaymentsToAcquirePropertyPlantAndEquipment")
+    fcf = op_cash - capex if op_cash is not None and capex is not None else None
 
-    end_date = latest.get("end", "")
-    fp = latest.get("fp", "Q?")
-    year = int(end_date[:4]) if end_date else 0
-    period = f"{fp} {year}" if end_date else "Recent Quarter"
-
+    fp = latest["fp"]
     _next = {"Q1": "Q2", "Q2": "Q3", "Q3": "Q4", "Q4": "Q1"}
-    next_fp = _next.get(fp, "Next Q")
-    next_year = year + 1 if fp == "Q4" else year
-    next_period = f"{next_fp} {next_year}" if year else "Next Quarter"
+    period = f"{fp} (quarter ended {end_date})"
+    next_period = f"{_next.get(fp, 'Next Q')} (next quarter)"
 
-    return {
+    history = [
+        {"period": f"{q['fp']} · {q['end']}", "end": q["end"], "revenue": q["val"]}
+        for q in revenue_series[-HISTORY_QUARTERS:]
+    ]
+
+    scenario = {
         "company": f"{company_name} (NASDAQ/NYSE: {ticker.upper()})",
         "period": period,
         "next_period": next_period,
-        "context": f"Live SEC EDGAR data — most recent 10-Q ({end_date})",
-        "data_source": f"SEC EDGAR XBRL (10-Q filed {end_date})",
+        "context": f"Live SEC EDGAR data — most recent quarter ended {end_date}",
+        "data_source": f"SEC EDGAR XBRL (10-Q/10-K, quarter ended {end_date})",
         "financials": {
             "revenue_q3_actual": rev_current,
             "revenue_q3_prior_year": rev_prior,
             "revenue_growth_yoy": rev_growth,
             "gross_margin": gross_margin or 0,
-            "operating_expenses": opex,
+            "operating_expenses": opex or 0,
             "ebitda": ebitda or 0,
             "ebitda_margin": ebitda_margin or 0,
             "free_cash_flow": fcf or 0,
             "net_revenue_retention": None,
             "customer_churn_rate": None,
         },
-        "forward_guidance": {
-            "q4_revenue_low": int(rev_current * 0.97),
-            "q4_revenue_high": int(rev_current * 1.05),
-            "q4_opex_projected": int((opex or rev_current * 0.8) * 1.02),
-            "fy2024_revenue_target": int(rev_current * 4.1),
-        },
+        "revenue_history": history,
         "macro_context": {
             "fed_funds_rate": fed_rate,
-            "data_note": "Forward guidance estimated from trailing quarter; macro from public sources",
+            "data_note": "SEC filings carry no management guidance; the guidance range is the model forecast",
         },
         "risks": [
-            "Forward guidance estimated — check latest earnings call for official outlook",
+            "Guidance range is a model forecast — check the latest earnings call for management's official outlook",
             "Macro headwinds: elevated interest rates and uncertain consumer demand",
             "Competitive pricing pressure across the sector",
         ],
@@ -219,6 +271,18 @@ def build_edgar_scenario(ticker: str, company_name: str, facts: dict, fed_rate: 
             "Operating leverage as revenue scales",
         ],
     }
+
+    fc = build_model_forecast(scenario)
+    opex_ratio = (opex / rev_current) if opex and rev_current else 0
+    scenario["forward_guidance"] = {
+        "source": "model",
+        "q4_revenue_low": fc["low"],
+        "q4_revenue_high": fc["high"],
+        # Holds OpEx as a constant share of revenue at the model's base case.
+        "q4_opex_projected": round(fc["base"] * opex_ratio),
+    }
+    scenario["model_forecast"] = fc
+    return scenario
 
 
 def extract_revenue_data(facts: dict) -> Optional[dict]:
@@ -259,6 +323,16 @@ SCENARIOS = {
             "sales_cycle_days": 94,
             "cac_payback_months": 28,
         },
+        "revenue_history": [  # quarterly, oldest → newest; ends at the current quarter
+            {"period": "Q4 2022", "revenue": 448_000_000},
+            {"period": "Q1 2023", "revenue": 462_000_000},
+            {"period": "Q2 2023", "revenue": 474_000_000},
+            {"period": "Q3 2023", "revenue": 487_000_000},
+            {"period": "Q4 2023", "revenue": 503_000_000},
+            {"period": "Q1 2024", "revenue": 506_000_000},
+            {"period": "Q2 2024", "revenue": 514_000_000},
+            {"period": "Q3 2024", "revenue": 521_000_000},
+        ],
         "forward_guidance": {
             "q4_revenue_low": 530_000_000,
             "q4_revenue_high": 545_000_000,
@@ -304,6 +378,16 @@ SCENARIOS = {
             "inventory_days": 68,
             "backlog_value": 2_340_000_000,
         },
+        "revenue_history": [  # quarterly, oldest → newest; ends at the current quarter
+            {"period": "Q4 2022", "revenue": 1_150_000_000},
+            {"period": "Q1 2023", "revenue": 1_120_000_000},
+            {"period": "Q2 2023", "revenue": 1_165_000_000},
+            {"period": "Q3 2023", "revenue": 1_180_000_000},
+            {"period": "Q4 2023", "revenue": 1_175_000_000},
+            {"period": "Q1 2024", "revenue": 1_140_000_000},
+            {"period": "Q2 2024", "revenue": 1_190_000_000},
+            {"period": "Q3 2024", "revenue": 1_210_000_000},
+        ],
         "forward_guidance": {
             "q4_revenue_low": 1_180_000_000,
             "q4_revenue_high": 1_220_000_000,
@@ -348,6 +432,16 @@ SCENARIOS = {
             "weighted_avg_lease_term_years": 6.2,
             "debt_to_ebitda": 7.8,
         },
+        "revenue_history": [  # quarterly, oldest → newest; ends at the current quarter
+            {"period": "Q4 2022", "revenue": 300_000_000},
+            {"period": "Q1 2023", "revenue": 303_000_000},
+            {"period": "Q2 2023", "revenue": 306_000_000},
+            {"period": "Q3 2023", "revenue": 309_000_000},
+            {"period": "Q4 2023", "revenue": 311_000_000},
+            {"period": "Q1 2024", "revenue": 313_000_000},
+            {"period": "Q2 2024", "revenue": 316_000_000},
+            {"period": "Q3 2024", "revenue": 318_000_000},
+        ],
         "forward_guidance": {
             "q4_revenue_low": 312_000_000,
             "q4_revenue_high": 325_000_000,
@@ -373,6 +467,11 @@ SCENARIOS = {
         ],
     },
 }
+
+
+# Model forecasts are pure functions of revenue history, so compute them once.
+for _scenario in SCENARIOS.values():
+    _scenario["model_forecast"] = build_model_forecast(_scenario)
 
 
 def get_scenario_by_ticker(ticker: str) -> Optional[dict]:
