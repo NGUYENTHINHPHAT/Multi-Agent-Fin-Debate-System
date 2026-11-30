@@ -83,6 +83,56 @@ def test_find_ungrounded_figures_treats_risk_and_opportunity_narrative_figures_a
     assert find_ungrounded_figures(text, scenario) == []
 
 
+def test_find_ungrounded_figures_treats_bare_repeat_of_known_million_figure_as_grounded():
+    # Regression: seen in real eval runs (evals/results/20260820T061408Z.json)
+    # — the model states "$530M" once, then refers back to the same figure
+    # as bare "530" a sentence later. That was flagged as inventing a brand
+    # new $530, six orders of magnitude off from the real, already-cited
+    # number, purely because the suffix wasn't repeated.
+    scenario = {"financials": {}, "forward_guidance": {"q4_revenue_low": 530_000_000}, "macro_context": {}}
+    text = "Guidance holds at $530M, in line with the $530 floor discussed earlier."
+    assert 530.0 not in find_ungrounded_figures(text, scenario)
+
+
+def test_find_ungrounded_figures_treats_sum_of_two_known_dollar_values_as_grounded():
+    # An agent legitimately subtracting two real dollar figures (revenue
+    # minus opex) produces a third number that won't appear verbatim
+    # anywhere in the scenario — that shouldn't read as an invented figure.
+    scenario = {
+        "financials": {"revenue_q3_actual": 521_000_000, "operating_expenses": 398_000_000},
+        "forward_guidance": {},
+        "macro_context": {},
+    }
+    text = "That leaves roughly $123M of operating headroom."
+    assert 123_000_000.0 not in find_ungrounded_figures(text, scenario)
+
+
+def test_find_ungrounded_figures_does_not_derive_from_narrative_risk_figures():
+    # Regression: pairing a one-off narrative figure (e.g. a risk note's debt
+    # maturity amount) with an unrelated financials figure can coincidentally
+    # land within tolerance of a genuinely invented number and mask it —
+    # arithmetic grounding must stay scoped to financials/forward_guidance.
+    scenario = {
+        "financials": {"funds_from_operations": 156_000_000},
+        "forward_guidance": {},
+        "macro_context": {},
+        "risks": ["Debt refinancing: $840M maturing in 2025"],
+        "opportunities": [],
+    }
+    text = "FFO could hit $999M next quarter."
+    assert 999_000_000.0 in find_ungrounded_figures(text, scenario)
+
+
+def test_find_ungrounded_figures_excludes_percentage_fields_from_arithmetic_grounding():
+    # Guards the $1M floor on the two derivations above: without it, two
+    # unrelated percentage/rate fields sitting in the same dicts as real
+    # dollar figures could sum to a cited amount and incorrectly "explain
+    # away" an invented figure.
+    scenario = {"financials": {"gross_margin": 71.2, "customer_churn_rate": 4.2}, "forward_guidance": {}, "macro_context": {}}
+    text = "Unexpected true-up of $75.40 was billed."
+    assert 75.4 in find_ungrounded_figures(text, scenario)
+
+
 def test_stress_scenario_worsens_inputs_without_mutating_original():
     original = {
         "financials": {"operating_expenses": 100},

@@ -151,10 +151,34 @@ end-to-end eval run doesn't.
 
 Our engineering pipeline enforces a 100% pass rate on unit and regression
 tests, preventing schema crashes across diverse business models (e.g., tech
-SaaS vs. REITs). On the live model evaluation side, we achieve 100% format
-compliance on CFO outputs, maintain a low hallucination profile on
-financial metrics, and continuously calibrate Risk Officer sensitivity
-using automated stress variants.
+SaaS vs. REITs).
+
+On the live model evaluation side — most recent run: 3 scenarios ×
+baseline + stress × 2 repeats, 12 debates total (`evals/run_evals.py
+--stress --repeats 2`):
+
+- **Format compliance: 12/12 (100%)** — every CFO output hit all five
+  required sections and a MAINTAIN/RAISE/LOWER call.
+- **Risk calibration: baseline scenarios escalated 1/6 (17%) vs. stressed
+  scenarios 6/6 (100%)** — the Risk Officer's escalation decision tracks
+  scenario severity instead of firing on every run. This took a fix: an
+  earlier version of `RO_SYSTEM` gave the model no concrete escalation
+  threshold, so both baseline and stress escalated 100% of the time —
+  "risks exist" was enough to trigger it, and every scenario has some
+  routine risk by design. `RO_SYSTEM` now requires an IMPACT 4-5 /
+  LIKELIHOOD Medium-High risk (or an indefensible guidance range) before
+  escalating.
+- **Groundedness: ~9 flagged dollar figures per debate on average**,
+  cross-checked against source scenario data (down from ~20/debate before
+  two false-positive classes — dropped-suffix repeat mentions and
+  legitimate two-figure arithmetic — were fixed in `evals/checks.py`).
+  This is a heuristic, not a hallucination count: it can still flag a
+  correct number the model derived from real data, so treat flagged
+  figures as worth a human glance, not a pass/fail verdict.
+
+LLM output is stochastic, so these are point-in-time numbers from one run
+(`evals/results/*.json`, gitignored — not committed fixtures) rather than a
+guarantee. Re-run the command above to reproduce or refresh them.
 
 ## Design Patterns Demonstrated
 

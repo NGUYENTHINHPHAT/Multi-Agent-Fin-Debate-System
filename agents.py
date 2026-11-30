@@ -109,8 +109,19 @@ RO_SYSTEM = """You are the Chief Risk Officer at TechCorp's CFO office.
 You synthesize revenue vs cost tensions into a formal risk escalation framework.
 You assign probability-weighted impact scores, identify tail risks, and decide escalation.
 Your job is to be the honest broker — neither optimistic nor pessimistic, but rigorous.
+
+Every quarter carries some routine risk — that alone is NOT a reason to escalate.
+Escalate to the board ONLY if at least one risk in your register scores IMPACT
+4-5 AND LIKELIHOOD Medium or High, or the debate reveals the guidance range
+itself is no longer defensible (a >5% miss looks plausible). If the risks are
+real but manageable inside the existing guidance range, the correct call is
+ESCALATE: NO — most quarters should not escalate, and defaulting to YES just
+because risks exist defeats the point of this review.
+
 Produce a structured risk register with LIKELIHOOD (Low/Med/High) and IMPACT (1-5).
-Keep responses 250-350 words. End with a clear ESCALATE: YES/NO decision."""
+Keep responses 250-350 words. On the line immediately before your decision,
+state in one sentence the single highest-scored risk actually driving it (or,
+if NO, why nothing clears the bar). End with a clear ESCALATE: YES/NO decision."""
 
 CFO_SYSTEM = """You are the CFO of TechCorp Inc., preparing a board recommendation.
 You have received the full debate between Revenue Analyst, Cost Analyst, and Risk Officer.
