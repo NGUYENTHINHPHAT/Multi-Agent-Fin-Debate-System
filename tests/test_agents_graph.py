@@ -136,3 +136,34 @@ async def test_run_debate_stream_callback_receives_every_message(fake_llm_factor
 
     assert received == ["Revenue Analyst", "Cost Analyst", "Revenue Analyst", "Risk Officer", "CFO"]
     assert result["phase"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_every_agent_prompt_includes_the_model_forecast(fake_llm_factory):
+    llm = fake_llm_factory(FakeLLM({"Chief Risk Officer": "Register.\nESCALATE: NO"}))
+    graph = build_graph()
+    await graph.ainvoke(make_state(SCENARIOS["TCORP"]))
+
+    # RA, CA, RO and CFO each get the forecast block; the rebuttal works off
+    # the CA's challenge instead.
+    prompts = [call[1].content for call in llm.calls]
+    assert len(prompts) == 5
+    with_forecast = [i for i, p in enumerate(prompts) if "MODEL FORECAST" in p]
+    assert with_forecast == [0, 1, 3, 4]
+    assert "$538.1M" in prompts[4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["MFGCO", "REIT1"])
+async def test_system_prompts_name_the_scenario_company_not_techcorp(fake_llm_factory, key):
+    llm = fake_llm_factory(FakeLLM({"Chief Risk Officer": "Register.\nESCALATE: NO"}))
+    scenario = SCENARIOS[key]
+    await build_graph().ainvoke(make_state(scenario))
+
+    system_prompts = [call[0].content for call in llm.calls]
+    assert len(system_prompts) == 5
+    for prompt in system_prompts:
+        assert scenario["company"] in prompt
+        assert "TechCorp" not in prompt
+    # CFO template carries the period being guided, not a hardcoded Q4
+    assert f"## GUIDANCE RECOMMENDATION — {scenario['next_period']}" in system_prompts[-1]
