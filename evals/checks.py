@@ -13,12 +13,15 @@ import re
 from dataclasses import dataclass, field
 
 # ── CFO output format compliance ─────────────────────────────────────────────
+# Matched against markdown heading lines, case-insensitively. The guidance
+# heading carries the period ("## GUIDANCE RECOMMENDATION — Q2 (next quarter)",
+# or "## Q4 GUIDANCE RECOMMENDATION" in older runs), so match the name only.
 REQUIRED_CFO_SECTIONS = [
-    "## EXECUTIVE SUMMARY",
-    "## Q4 GUIDANCE RECOMMENDATION",
-    "## TOP 3 RISKS TO GUIDANCE",
-    "## BOARD RECOMMENDATION",
-    "## DISSENTING VIEW",
+    "EXECUTIVE SUMMARY",
+    "GUIDANCE RECOMMENDATION",
+    "TOP 3 RISKS TO GUIDANCE",
+    "BOARD RECOMMENDATION",
+    "DISSENTING VIEW",
 ]
 VALID_GUIDANCE_CALLS = ("MAINTAIN", "RAISE", "LOWER")
 
@@ -46,7 +49,8 @@ def check_cfo_format(cfo_output: str) -> FormatCheckResult:
     in agents.py. This is a hard, deterministic check — the system prompt gives
     the model an explicit template, so drift here means the model isn't
     following instructions (or the template needs updating)."""
-    missing = [s for s in REQUIRED_CFO_SECTIONS if s not in cfo_output]
+    headings = [line.upper() for line in cfo_output.splitlines() if line.lstrip().startswith("##")]
+    missing = [s for s in REQUIRED_CFO_SECTIONS if not any(s in h for h in headings)]
     has_call = any(call in cfo_output.upper() for call in VALID_GUIDANCE_CALLS)
     return FormatCheckResult(ok=not missing and has_call, missing_sections=missing, has_guidance_call=has_call)
 
@@ -85,17 +89,97 @@ def _known_numeric_values(scenario: dict) -> list[float]:
         for item in scenario.get(section, []):
             if isinstance(item, str):
                 values.extend(extract_dollar_figures(item))
+    # The deterministic model forecast (base/range, EBITDA scenarios,
+    # sensitivity grid) is source data the agents are told to cite.
+    values.extend(_forecast_dollar_values(scenario))
     return values
+
+
+def _forecast_dollar_values(scenario: dict) -> list[float]:
+    from forecast import get_model_forecast, grounding_values
+    return grounding_values(get_model_forecast(scenario))
+
+
+# Percentages, day-counts, and ratios (gross_margin, churn_rate, fed_funds_rate,
+# ...) live in the same scenario dicts as real dollar figures but aren't
+# dollar-scale — every scenario's actual $ values run in the hundreds of
+# millions. Gating the two derivations below on this floor keeps them from
+# "explaining away" a small invented dollar figure via a coincidental match
+# against a percentage field.
+_DOLLAR_SCALE_FLOOR = 1_000_000
+
+
+def _implied_million_billion_values(known: list[float]) -> list[float]:
+    """Finance prose routinely states a headline figure once with its
+    magnitude suffix ("$530M") and refers back to it bare a sentence or two
+    later ("...down from 530..."). extract_dollar_figures has no way to know
+    that second mention meant millions, so it comes back as a literal $530 —
+    six orders of magnitude off from the real, already-grounded number.
+    Treating "known dollar value with the M/B implied" as grounded too
+    catches that class without loosening the check for anything else."""
+    implied = []
+    for k in known:
+        if abs(k) >= _DOLLAR_SCALE_FLOOR:
+            implied.append(k / 1_000_000)
+        if abs(k) >= 1_000_000_000:
+            implied.append(k / 1_000_000_000)
+    return implied
+
+
+def _structured_dollar_values(scenario: dict) -> list[float]:
+    """financials + forward_guidance only, at dollar scale — the coherent,
+    same-entity figures a model would actually combine arithmetically (this
+    quarter's revenue minus opex, this year's revenue vs last year's, ...).
+    Deliberately excludes macro_context and risks/opportunities narrative
+    figures: those are one-off, unrelated numbers (e.g. REIT1's "$840M debt
+    maturing" risk note), and pairing them with unrelated financials produces
+    numeric coincidences with no real meaning — e.g. $840M + $156M FFO lands
+    within 3% of a genuinely invented $999M, which would hide it instead of
+    catching a legitimate derivation."""
+    values = [
+        float(v)
+        for section in ("financials", "forward_guidance")
+        for v in scenario.get(section, {}).values()
+        if isinstance(v, (int, float)) and abs(v) >= _DOLLAR_SCALE_FLOOR
+    ]
+    # Model base/low/high are same-entity figures too (e.g. "guidance midpoint
+    # is $0.6M below the model base"). The sensitivity grid is left out: 25
+    # cells would make pairwise sums match almost anything.
+    from forecast import get_model_forecast
+    fc = get_model_forecast(scenario) or {}
+    values += [float(fc[k]) for k in ("base", "low", "high") if fc.get(k)]
+    return values
+
+
+def _pairwise_derived_values(dollar_scale: list[float]) -> list[float]:
+    """An agent legitimately doing arithmetic on two real dollar figures (e.g.
+    revenue minus opex, or this year's revenue minus last year's) produces a
+    third real number that won't appear verbatim anywhere in the scenario
+    data. Accepting sums/differences of dollar-scale pairs as grounded too
+    catches that case without accepting arbitrary invented numbers."""
+    derived = []
+    for i, a in enumerate(dollar_scale):
+        for b in dollar_scale[i + 1:]:
+            derived.append(a + b)
+            derived.append(abs(a - b))
+    return derived
 
 
 def find_ungrounded_figures(text: str, scenario: dict, tolerance: float = 0.03) -> list[float]:
     """Returns $ figures mentioned in `text` that don't approximately match any
-    numeric value in the scenario's financials/forward_guidance/macro_context.
+    numeric value in the scenario — directly, with an implied million/billion
+    suffix (a bare repeat mention of an already-cited figure), or as the
+    sum/difference of two known dollar-scale values (legitimate arithmetic).
     A non-empty result is a hint the model may be inventing numbers, not proof."""
     known = _known_numeric_values(scenario)
+    acceptable = (
+        known
+        + _implied_million_billion_values(known)
+        + _pairwise_derived_values(_structured_dollar_values(scenario))
+    )
     ungrounded = []
     for figure in extract_dollar_figures(text):
-        if not any(abs(figure - k) / max(abs(k), 1.0) < tolerance for k in known):
+        if not any(abs(figure - k) / max(abs(k), 1.0) < tolerance for k in acceptable):
             ungrounded.append(figure)
     return ungrounded
 

@@ -14,6 +14,8 @@ from langgraph.graph import StateGraph, END
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from forecast import format_forecast_for_prompt
+
 # ── LLM Setup ──────────────────────────────────────────────────────────────
 def get_llm(temperature: float = 0.7):
     return ChatAnthropic(
@@ -91,33 +93,46 @@ SAMPLE_SCENARIO = {
 }
 
 # ── Agent Prompts ────────────────────────────────────────────────────────────
-RA_SYSTEM = """You are the Revenue Analyst at TechCorp's CFO office. 
+# Templates: {company} and {next_period} are filled from the scenario being
+# debated (see system_prompt()), so every run names the right company and quarter.
+RA_SYSTEM = """You are the Revenue Analyst in the CFO office of {company}.
 You are analytically rigorous, optimistic but data-driven, and defend revenue projections with specific metrics.
 You cite NRR, pipeline coverage ratios, and cohort retention as your primary evidence.
 When challenged, you hold your ground with data but acknowledge legitimate concerns.
 Speak in first person. Be specific with numbers. Keep responses to 200-300 words.
 Format key metrics as [METRIC: value] inline."""
 
-CA_SYSTEM = """You are the Cost Analyst at TechCorp's CFO office.
+CA_SYSTEM = """You are the Cost Analyst in the CFO office of {company}.
 You are skeptical of revenue projections and laser-focused on margin compression risks.
 You cross-examine assumptions, question CAC payback periods, and flag opex creep.
 You are the devil's advocate. You challenge optimistic projections with structural cost arguments.
 When debating, be pointed but professional. Keep responses 200-300 words.
 Format cost concerns as [RISK: description] inline."""
 
-RO_SYSTEM = """You are the Chief Risk Officer at TechCorp's CFO office.
+RO_SYSTEM = """You are the Chief Risk Officer in the CFO office of {company}.
 You synthesize revenue vs cost tensions into a formal risk escalation framework.
 You assign probability-weighted impact scores, identify tail risks, and decide escalation.
 Your job is to be the honest broker — neither optimistic nor pessimistic, but rigorous.
-Produce a structured risk register with LIKELIHOOD (Low/Med/High) and IMPACT (1-5).
-Keep responses 250-350 words. End with a clear ESCALATE: YES/NO decision."""
 
-CFO_SYSTEM = """You are the CFO of TechCorp Inc., preparing a board recommendation.
+Every quarter carries some routine risk — that alone is NOT a reason to escalate.
+Escalate to the board ONLY if at least one risk in your register scores IMPACT
+4-5 AND LIKELIHOOD Medium or High, or the debate reveals the guidance range
+itself is no longer defensible (a >5% miss looks plausible). If the risks are
+real but manageable inside the existing guidance range, the correct call is
+ESCALATE: NO — most quarters should not escalate, and defaulting to YES just
+because risks exist defeats the point of this review.
+
+Produce a structured risk register with LIKELIHOOD (Low/Med/High) and IMPACT (1-5).
+Keep responses 250-350 words. On the line immediately before your decision,
+state in one sentence the single highest-scored risk actually driving it (or,
+if NO, why nothing clears the bar). End with a clear ESCALATE: YES/NO decision."""
+
+CFO_SYSTEM = """You are the CFO of {company}, preparing a board recommendation.
 You have received the full debate between Revenue Analyst, Cost Analyst, and Risk Officer.
 Your job is to synthesize the debate into a decisive, board-ready recommendation.
 Structure your output EXACTLY as:
 ## EXECUTIVE SUMMARY (2 sentences)
-## Q4 GUIDANCE RECOMMENDATION
+## GUIDANCE RECOMMENDATION — {next_period}
 - Revenue: $[low]M–$[high]M
 - EBITDA Margin: X%–Y%
 - Key Assumption: [one sentence]
@@ -130,8 +145,16 @@ Structure your output EXACTLY as:
 ## DISSENTING VIEW
 [Acknowledge the losing argument in 1 sentence]"""
 
+def system_prompt(template: str, scenario: dict) -> str:
+    """Fill a system-prompt template with the company and period under review."""
+    return template.format(
+        company=scenario.get("company", "the company"),
+        next_period=scenario.get("next_period", "Next Quarter"),
+    )
+
+
 # ── Escalation Parsing ────────────────────────────────────────────────────────
-_GENERIC_ESCALATION_REASON = "Material disagreement on Q4 assumptions"
+_GENERIC_ESCALATION_REASON = "Material disagreement on next-quarter assumptions"
 
 
 def parse_escalation(content: str) -> tuple[bool, Optional[str]]:
@@ -190,14 +213,16 @@ async def revenue_analyst_node(state: FinanceState) -> dict:
 
 {next_period} GUIDANCE RANGE: ${fwd['q4_revenue_low']:,} – ${fwd['q4_revenue_high']:,}
 
+{format_forecast_for_prompt(scenario)}
+
 KEY FACTS:
 - {scenario['risks'][0]}
 - {scenario['opportunities'][0]}
 
-Provide your revenue analysis and defend the {next_period} guidance range. Be specific about pipeline coverage and NRR expansion assumptions."""
+Provide your revenue analysis and defend the {next_period} guidance range. Use the model forecast as your quantitative baseline: argue why the quarter should land at, above, or below its base case. Be specific about pipeline coverage and NRR expansion assumptions."""
 
     response = await llm.ainvoke([
-        SystemMessage(content=RA_SYSTEM),
+        SystemMessage(content=system_prompt(RA_SYSTEM, scenario)),
         HumanMessage(content=prompt)
     ])
 
@@ -241,6 +266,8 @@ STEP 1 — YOUR INDEPENDENT COST ANALYSIS (from raw data):
 - IT Budget Freeze: {macro.get('customer_segment_IT_budget_freeze_pct', 'N/A')}% of customer segment
 - Competitor price cuts: {macro.get('competitor_pricing_cuts_pct', 'N/A')}%
 
+{format_forecast_for_prompt(scenario)}
+
 STRUCTURAL RISKS TO CONSIDER:
 {chr(10).join('- ' + r for r in scenario['risks'])}
 
@@ -250,10 +277,10 @@ Now read their position and identify where their assumptions conflict with your 
 REVENUE ANALYST'S POSITION:
 {state['revenue_analysis']}
 
-Provide: (1) your independent cost view, (2) specific points where you disagree with the RA and why. Be adversarial but factual. Focus on margin compression, opex ramp, and CAC efficiency."""
+Provide: (1) your independent cost view, (2) specific points where you disagree with the RA and why. Be adversarial but factual. Focus on margin compression, opex ramp, and CAC efficiency. When you argue the downside, say which model EBITDA scenario (bear/base/bull) you think is most likely and why."""
 
     response = await llm.ainvoke([
-        SystemMessage(content=CA_SYSTEM),
+        SystemMessage(content=system_prompt(CA_SYSTEM, scenario)),
         HumanMessage(content=prompt)
     ])
 
@@ -293,7 +320,7 @@ async def revenue_rebuttal_node(state: FinanceState) -> dict:
     # "AI module" / "Federal pipeline" onto opportunities from other sectors.
     opportunity_lines = "\n".join(f"- {o}" for o in opportunities[:2]) or "- No major upside catalysts on file"
 
-    prompt = f"""The Cost Analyst has challenged your Q4 projections. Rebut their concerns point by point.
+    prompt = f"""The Cost Analyst has challenged your {scenario.get('next_period', 'next-quarter')} projections. Rebut their concerns point by point.
 
 COST ANALYST'S CHALLENGE:
 {state['cost_analysis']}
@@ -305,7 +332,7 @@ Your context:
 Provide a sharp, data-backed rebuttal. Acknowledge 1-2 valid points from CA but hold your guidance."""
 
     response = await llm.ainvoke([
-        SystemMessage(content=RA_SYSTEM),
+        SystemMessage(content=system_prompt(RA_SYSTEM, scenario)),
         HumanMessage(content=prompt)
     ])
 
@@ -366,6 +393,9 @@ STEP 1 — YOUR INDEPENDENT RISK ASSESSMENT (from raw financials):
 - Fed Funds Rate: {macro.get('fed_funds_rate', 'N/A')}%
 - Sector Growth: {macro.get('enterprise_software_growth_sector', macro.get('industrial_pmi', 'N/A'))}
 
+{format_forecast_for_prompt(scenario)}
+If management guidance sits outside the model range, weigh that as direct evidence on whether the guidance range is still defensible.
+
 KNOWN RISKS:
 {chr(10).join('- ' + r for r in scenario['risks'])}
 
@@ -380,7 +410,7 @@ Now review what the analysts argued and identify where they were right, wrong, o
 Produce your formal risk register. Score each risk (LIKELIHOOD: Low/Med/High, IMPACT: 1-5), identify gaps in both analysts' views, and decide: ESCALATE: YES or ESCALATE: NO."""
 
     response = await llm.ainvoke([
-        SystemMessage(content=RO_SYSTEM),
+        SystemMessage(content=system_prompt(RO_SYSTEM, scenario)),
         HumanMessage(content=prompt)
     ])
 
@@ -452,12 +482,15 @@ CURRENT GUIDANCE:
 - {next_period} OpEx Target: ${fwd['q4_opex_projected']:,}
 {fy_target_line}
 
+{format_forecast_for_prompt(scenario)}
+
 DISAGREEMENT SCORE: {state.get('disagreement_score', 0.5):.0%} tension between analysts
 
+Anchor your guidance recommendation to the model range above; if you recommend a range outside it, say why in the Key Assumption line.
 Produce your structured board recommendation following the exact format in your system instructions."""
 
     response = await llm.ainvoke([
-        SystemMessage(content=CFO_SYSTEM),
+        SystemMessage(content=system_prompt(CFO_SYSTEM, scenario)),
         HumanMessage(content=prompt)
     ])
 

@@ -69,7 +69,7 @@ def test_escalate_yes_with_no_surrounding_text_falls_back_to_generic_reason():
     content = "ESCALATE: YES"
     escalate, reason = parse_escalation(content)
     assert escalate is True
-    assert reason == "Material disagreement on Q4 assumptions"
+    assert reason == "Material disagreement on next-quarter assumptions"
 
 
 def test_escalate_reason_skips_blank_lines():
